@@ -19,6 +19,11 @@ public struct AsyncRawCSVIterator<Encoding: _UnicodeEncoding>: AsyncIteratorProt
     @usableFromInline
     var pieces: [String] = []
 
+    /// A row read ahead of time while checking whether a blank line is trailing whitespace
+    /// or an invalid row in the middle of the file. Consumed by the next call to `readLine()`.
+    @usableFromInline
+    var bufferedPieces: [String]?
+
     var bytes: [UInt8] = []
 
     public private(set) var headers: [String]?
@@ -91,18 +96,47 @@ public struct AsyncRawCSVIterator<Encoding: _UnicodeEncoding>: AsyncIteratorProt
         }
 
         guard pieces.count == headerCount else {
+            // A blank line only counts as an invalid row if real content still follows it;
+            // one made up entirely of trailing blank lines is treated as the end of the file.
+            let invalidPieces = pieces
+            if invalidPieces.count == 1, invalidPieces[0].isEmpty {
+                guard let following = try await nextSignificantLine() else {
+                    return nil
+                }
+                bufferedPieces = following
+            }
+
             if skipInvalidRows {
                 return try await next()
             } else {
-                throw CSVError.invalidRow(pieces: pieces)
+                throw CSVError.invalidRow(pieces: invalidPieces)
             }
         }
 
         return pieces
     }
 
+    /// Reads ahead, skipping over blank lines, to find the next line with content.
+    /// Returns `nil` if only blank lines remain before the end of the file.
+    @usableFromInline
+    mutating func nextSignificantLine() async throws -> [String]? {
+        while try await readLine() {
+            if pieces.count == 1, pieces[0].isEmpty {
+                continue
+            }
+            return pieces
+        }
+        return nil
+    }
+
     @usableFromInline
     mutating func readLine() async throws -> Bool {
+        if let bufferedPieces {
+            pieces = bufferedPieces
+            self.bufferedPieces = nil
+            return true
+        }
+
         var isEscaped = false
         var hasDelimeter = false
 
